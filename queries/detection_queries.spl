@@ -1,0 +1,91 @@
+/*
+ * SOC Detection Lab - Brute Force (T1110)
+ * Sourcetype: WinEventLog:Security | Index: endpoint
+ * Each search is standalone; run them in order when validating the lab.
+ */
+
+
+/* ------------------------------------------------------------------
+ * 0. Sanity check: is the endpoint data arriving at all?
+ * ------------------------------------------------------------------ */
+index=endpoint sourcetype=WinEventLog:Security
+| stats count BY EventCode
+| sort -count
+
+
+/* ------------------------------------------------------------------
+ * 1. Are failed logons being written?
+ *    If this returns nothing, the audit policy is the problem,
+ *    not the search.
+ * ------------------------------------------------------------------ */
+index=endpoint sourcetype=WinEventLog:Security EventCode=4625
+| stats count AS failed BY Account_Name
+| sort -failed
+
+
+/* ------------------------------------------------------------------
+ * 2. Failed logons over time (the shape of the attack)
+ * ------------------------------------------------------------------ */
+index=endpoint sourcetype=WinEventLog:Security EventCode=4625
+| timechart span=1h count
+
+
+/* ------------------------------------------------------------------
+ * 3. THE DETECTION
+ *    Failed logons and successful logons for the same account
+ *    inside one window; alert only when both cross their threshold.
+ * ------------------------------------------------------------------ */
+index=endpoint sourcetype=WinEventLog:Security (EventCode=4625 OR EventCode=4624) Account_Name!="-"
+| stats count(eval(EventCode=4625)) AS failed
+        count(eval(EventCode=4624)) AS success
+        values(Source_Network_Address) AS src
+  BY Account_Name
+| where failed >= 5 AND success >= 1
+| sort -failed
+
+
+/* ------------------------------------------------------------------
+ * 4. Which logon type were the failures?
+ *    type 2 = interactive, 3 = network, 10 = RDP.
+ *    Tells you whether this was someone at the keyboard
+ *    or something reaching in over the network.
+ * ------------------------------------------------------------------ */
+index=endpoint sourcetype=WinEventLog:Security EventCode=4625
+| stats count BY Logon_Type
+
+
+/* ------------------------------------------------------------------
+ * 5. Where did the failures come from?
+ * ------------------------------------------------------------------ */
+index=endpoint sourcetype=WinEventLog:Security EventCode=4625
+| stats count BY Source_Network_Address
+| sort -count
+
+
+/* ------------------------------------------------------------------
+ * 6. Success vs failure per account (after the detection fires,
+ *    to see the account against its own baseline)
+ * ------------------------------------------------------------------ */
+index=endpoint sourcetype=WinEventLog:Security (EventCode=4624 OR EventCode=4625)
+        Account_Name!="*$" Account_Name!=SYSTEM Account_Name!=LOCAL* Account_Name!=NETWORK*
+| stats count(eval(EventCode=4624)) AS Success
+        count(eval(EventCode=4625)) AS Failed
+  BY Account_Name
+| sort -Failed
+
+
+/* ------------------------------------------------------------------
+ * 7. Post-logon activity: what did the account do after getting in?
+ *    4688 process creation, 4672 special privileges.
+ * ------------------------------------------------------------------ */
+index=endpoint sourcetype=WinEventLog:Security (EventCode=4688 OR EventCode=4672) Account_Name=lab_user
+| table _time EventCode Account_Name New_Process_Name
+| sort _time
+
+
+/* ------------------------------------------------------------------
+ * 8. Test cases - the false positive control
+ *    normal_user must NOT appear in search 3.
+ * ------------------------------------------------------------------ */
+index=endpoint sourcetype=WinEventLog:Security (EventCode=4625 OR EventCode=4624) Account_Name=normal_user
+| stats count(eval(EventCode=4625)) AS failed count(eval(EventCode=4624)) AS success BY Account_Name
