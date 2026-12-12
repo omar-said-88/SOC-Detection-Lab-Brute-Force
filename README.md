@@ -98,6 +98,10 @@ index=endpoint sourcetype=WinEventLog:Security (EventCode=4625 OR EventCode=4624
 | Success vs failure by account | The account against its own baseline |
 | Failed logons by logon type | Console, network or RDP |
 
+![SOC Detection Lab dashboard](screenshots/dashboard.png)
+
+![SOC Detection Lab dashboard, lower panels](screenshots/dashboard-2.png)
+
 ---
 
 ## 5. Test cases
