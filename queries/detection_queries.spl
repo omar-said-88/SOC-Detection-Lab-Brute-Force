@@ -16,7 +16,8 @@ index=endpoint sourcetype=WinEventLog:Security
 /* ------------------------------------------------------------------
  * 1. Are failed logons being written?
  *    If this returns nothing, the audit policy is the problem,
- *    not the search.
+ *    not the search. Check with:
+ *      auditpol /get /subcategory:"Logon"
  * ------------------------------------------------------------------ */
 index=endpoint sourcetype=WinEventLog:Security EventCode=4625
 | stats count AS failed BY Account_Name
@@ -31,13 +32,20 @@ index=endpoint sourcetype=WinEventLog:Security EventCode=4625
 
 
 /* ------------------------------------------------------------------
- * 3. THE DETECTION
- *    Failed logons and successful logons for the same account
- *    inside one window; alert only when both cross their threshold.
+ * 3. THE DETECTION (same-window correlation)
+ *    Failed and successful logons for the same account inside one
+ *    window. Success is restricted to interactive, network and RDP
+ *    logons, and dc() separates a single-source brute force from a
+ *    password spray.
+ *
+ *    Set the window on the saved search (15 minutes), not in the text.
  * ------------------------------------------------------------------ */
-index=endpoint sourcetype=WinEventLog:Security (EventCode=4625 OR EventCode=4624) Account_Name!="-"
+index=endpoint sourcetype=WinEventLog:Security
+        (EventCode=4625 OR (EventCode=4624 Logon_Type IN (2,3,10)))
+        Account_Name!="-"
 | stats count(eval(EventCode=4625)) AS failed
         count(eval(EventCode=4624)) AS success
+        dc(Source_Network_Address) AS src_count
         values(Source_Network_Address) AS src
   BY Account_Name
 | where failed >= 5 AND success >= 1
@@ -45,7 +53,24 @@ index=endpoint sourcetype=WinEventLog:Security (EventCode=4625 OR EventCode=4624
 
 
 /* ------------------------------------------------------------------
- * 4. Which logon type were the failures?
+ * 4. THE ORDERED VERSION
+ *    Returns a 4624 only when at least five 4625 events for the same
+ *    account came before it. current=f excludes the current event,
+ *    and there is deliberately no window: a window would reset the
+ *    count after N unrelated events and the sequence would be missed.
+ * ------------------------------------------------------------------ */
+index=endpoint sourcetype=WinEventLog:Security
+        (EventCode=4625 OR EventCode=4624) Account_Name!="-"
+| sort 0 + _time
+| streamstats current=f
+    count(eval(EventCode=4625)) AS fails_before
+  BY Account_Name
+| where EventCode=4624 AND fails_before >= 5
+| table _time Account_Name Source_Network_Address fails_before
+
+
+/* ------------------------------------------------------------------
+ * 5. Which logon type were the failures?
  *    type 2 = interactive, 3 = network, 10 = RDP.
  *    Tells you whether this was someone at the keyboard
  *    or something reaching in over the network.
@@ -55,7 +80,7 @@ index=endpoint sourcetype=WinEventLog:Security EventCode=4625
 
 
 /* ------------------------------------------------------------------
- * 5. Where did the failures come from?
+ * 6. Where did the failures come from?
  * ------------------------------------------------------------------ */
 index=endpoint sourcetype=WinEventLog:Security EventCode=4625
 | stats count BY Source_Network_Address
@@ -63,7 +88,17 @@ index=endpoint sourcetype=WinEventLog:Security EventCode=4625
 
 
 /* ------------------------------------------------------------------
- * 6. Success vs failure per account (after the detection fires,
+ * 7. The 4625 Sub_Status tells you why the logon failed.
+ *    0xC000006A = wrong password
+ *    0xC0000064 = username does not exist
+ * ------------------------------------------------------------------ */
+index=endpoint sourcetype=WinEventLog:Security EventCode=4625
+| stats count BY Status, Sub_Status
+| sort -count
+
+
+/* ------------------------------------------------------------------
+ * 8. Success vs failure per account (after the detection fires,
  *    to see the account against its own baseline)
  * ------------------------------------------------------------------ */
 index=endpoint sourcetype=WinEventLog:Security (EventCode=4624 OR EventCode=4625)
@@ -75,7 +110,7 @@ index=endpoint sourcetype=WinEventLog:Security (EventCode=4624 OR EventCode=4625
 
 
 /* ------------------------------------------------------------------
- * 7. Post-logon activity: what did the account do after getting in?
+ * 9. Post-logon activity: what did the account do after getting in?
  *    4688 process creation, 4672 special privileges.
  * ------------------------------------------------------------------ */
 index=endpoint sourcetype=WinEventLog:Security (EventCode=4688 OR EventCode=4672) Account_Name=lab_user
@@ -84,8 +119,8 @@ index=endpoint sourcetype=WinEventLog:Security (EventCode=4688 OR EventCode=4672
 
 
 /* ------------------------------------------------------------------
- * 8. Test cases - the false positive control
- *    normal_user must NOT appear in search 3.
+ * 10. Test cases - the false positive control
+ *     normal_user must NOT appear in search 3.
  * ------------------------------------------------------------------ */
 index=endpoint sourcetype=WinEventLog:Security (EventCode=4625 OR EventCode=4624) Account_Name=normal_user
 | stats count(eval(EventCode=4625)) AS failed count(eval(EventCode=4624)) AS success BY Account_Name
